@@ -5,6 +5,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from agent.tool_guardrails import ToolGuardrailDecision
 from run_agent import AIAgent
 
 
@@ -327,6 +328,23 @@ def test_generic_plugin_request_halts_after_first_failed_tool_result():
     )
     assert "hermes.tool_guardrail.request/v1" in tool_result
     assert "Tool loop hard stop" in tool_result
+
+
+def test_repeated_plugin_request_does_not_claim_non_retryable_blocker():
+    agent = _make_agent("terminal")
+    decision = ToolGuardrailDecision(
+        action="halt",
+        code="requested_no_ready_pod",
+        message="No ready pod was returned",
+        tool_name="terminal",
+        count=4,
+    )
+
+    response = agent._toolguard_controlled_halt_response(decision)
+
+    assert "stopped retrying" in response
+    assert "4 repeated non-progressing attempts" in response
+    assert "non-retryable blocker" not in response
 
 
 def test_config_enabled_hard_stop_run_conversation_returns_controlled_guardrail_halt_without_top_level_error():

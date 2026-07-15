@@ -5597,7 +5597,7 @@ class AIAgent:
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         tool = decision.tool_name or "a tool"
-        if decision.code.startswith("requested_"):
+        if decision.code.startswith("requested_") and decision.count <= 1:
             return (
                 f"I stopped after {tool} reported a non-retryable blocker "
                 f"({decision.code}) on attempt {decision.count}: {decision.message} "
