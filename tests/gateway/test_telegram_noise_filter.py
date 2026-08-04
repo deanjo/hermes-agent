@@ -8,6 +8,7 @@ from agent.conversation_compression import (
 )
 from gateway.config import Platform
 from gateway.run import (
+    _looks_like_gateway_provider_error,
     _prepare_gateway_status_message,
     _sanitize_gateway_final_response,
 )
@@ -343,3 +344,38 @@ def test_chat_gateways_redact_all_issue_23810_credential_shapes(platform, shape_
     # Prose around the secret is preserved — redaction is surgical.
     assert "here is the token you asked me to echo" in sanitized
     assert sanitized.endswith("done.")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "HTTP 401 表示请求没有通过身份认证，请先检查凭据是否过期。",
+        "HTTP 403 表示服务端理解请求，但当前身份没有访问权限。",
+        "⚠️ HTTP 502 表示网关没有及时拿到上游响应，建议先看上游日志。",
+        "【HTTP 404】表示没有找到对应资源，请检查请求路径。",
+    ],
+)
+def test_normal_http_status_explanations_are_not_provider_errors(answer):
+    assert _looks_like_gateway_provider_error(answer) is False
+    assert _sanitize_gateway_final_response(Platform.TELEGRAM, answer) == answer
+
+
+@pytest.mark.parametrize(
+    "provider_error",
+    [
+        "API call failed after 3 retries",
+        "Provider authentication failed",
+        "Non-retryable error: exhausted all providers",
+        "Rate limited after 5 retries",
+        "Error code: invalid_request_error",
+        "Incorrect API key provided",
+        "Invalid API key",
+    ],
+)
+def test_explicit_provider_error_envelopes_are_still_filtered(provider_error):
+    assert _looks_like_gateway_provider_error(provider_error) is True
+    sanitized = _sanitize_gateway_final_response(
+        Platform.TELEGRAM, provider_error
+    )
+    assert sanitized != provider_error
+    assert "provider" in sanitized.lower()

@@ -539,6 +539,10 @@ def _gateway_provider_error_reply(text: str) -> str:
     )
 
 
+# Do not use a bare ``http <status>`` marker here. Troubleshooting answers
+# routinely begin with text such as "HTTP 502 表示网关错误"; that is normal
+# assistant prose, not a provider-error envelope. Genuine provider failures
+# still match one of the explicit markers below.
 _GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(
     r"^\s*(\W*\s*)?("
     r"api\s+(?:call\s+)?failed"
@@ -546,7 +550,6 @@ _GATEWAY_PROVIDER_ERROR_SHAPE_RE = re.compile(
     r"|non-retryable\s+error"
     r"|rate\s+limited\s+after\s+\d+\s+retries"
     r"|error\s+code\s*:"
-    r"|http\s*\d{3}\b"
     r"|incorrect\s+api\s+key"
     r"|invalid\s+api\s+key"
     r")",
@@ -558,8 +561,7 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
     """True when text is infrastructure/provider failure, not normal content.
 
     Two heuristics combined so the rewrite only fires on actual provider
-    error envelopes, not on assistant prose that happens to mention an
-    HTTP status code:
+    error envelopes, not on ordinary assistant prose:
 
     1. The text is short — real provider errors are 1–3 lines of envelope
        text; assistant answers are usually longer.
@@ -570,8 +572,7 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
     if not text:
         return False
     body = str(text).strip()
-    # Provider failure envelopes are short. Assistant answers that happen
-    # to mention HTTP status codes ("HTTP 404 means...") tend to be longer.
+    # Provider failure envelopes are short; longer prose is user content.
     if len(body) > 400 or body.count("\n") > 4:
         return False
     return bool(_GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(body))
