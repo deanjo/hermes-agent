@@ -255,11 +255,17 @@ def build_bundle_invocation_message(
     user_instruction: str = "",
     task_id: str | None = None,
     platform: str | None = None,
-) -> Optional[Tuple[str, List[str], List[str]]]:
+    include_allowed_tools: bool = False,
+) -> Optional[
+    Tuple[str, List[str], List[str]]
+    | Tuple[str, List[str], List[str], Optional[list[str]]]
+]:
     """Build the user message content for a bundle slash command invocation.
 
     Returns ``(message, loaded_skill_names, missing_skill_names)`` or
-    ``None`` if the bundle wasn't found.
+    ``None`` if the bundle wasn't found.  Gateway callers may request a
+    fourth value containing the intersection of every loaded skill's declared
+    ``allowed-tools`` policy.
 
     A bundle that references skills the user doesn't have installed still
     loads — the agent gets a note about which ones were skipped. This is
@@ -283,7 +289,12 @@ def build_bundle_invocation_message(
 
     # Late import to avoid pulling tools/* at module import time and to
     # keep skill_bundles cheap to import in test environments.
-    from agent.skill_commands import _load_skill_payload, _build_skill_message
+    from agent.skill_commands import (
+        _build_skill_message,
+        _load_skill_payload,
+        _loaded_skill_allowed_tools,
+        combine_skill_allowed_tools,
+    )
 
     try:
         from agent.skill_utils import get_disabled_skill_names
@@ -295,6 +306,7 @@ def build_bundle_invocation_message(
     missing: List[str] = []
     disabled: List[str] = []
     skill_blocks: List[str] = []
+    allowed_tool_policies: list[Optional[list[str]]] = []
     seen: set[str] = set()
 
     bundle_name = info["name"]
@@ -336,6 +348,9 @@ def build_bundle_invocation_message(
                 session_id=task_id,
             )
         )
+        allowed_tool_policies.append(
+            _loaded_skill_allowed_tools(loaded_skill, skill_dir)
+        )
         loaded_names.append(skill_name)
 
     if not skill_blocks:
@@ -365,7 +380,10 @@ def build_bundle_invocation_message(
         )
 
     header = "\n".join(header_lines)
-    return ("\n\n".join([header, *skill_blocks]), loaded_names, missing)
+    result = ("\n\n".join([header, *skill_blocks]), loaded_names, missing)
+    if include_allowed_tools:
+        return (*result, combine_skill_allowed_tools(allowed_tool_policies))
+    return result
 
 
 # ---------------------------------------------------------------------------

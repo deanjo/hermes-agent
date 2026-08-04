@@ -536,6 +536,43 @@ class TestThreadToolWhitelist:
         finally:
             clear_thread_tool_whitelist()
 
+    def test_whitelist_propagates_to_concurrent_tool_worker(self, monkeypatch):
+        """Hermes' explicit context wrapper must carry the hard gate."""
+        import concurrent.futures
+
+        from hermes_cli.plugins import (
+            clear_thread_tool_whitelist,
+            set_thread_tool_whitelist,
+        )
+        from tools.thread_context import propagate_context_to_thread
+
+        monkeypatch.setattr(
+            "hermes_cli.plugins.invoke_hook",
+            lambda hook_name, **kwargs: [],
+        )
+        monkeypatch.setattr(
+            "tools.thread_context._callback_api",
+            lambda: (
+                lambda: None,
+                lambda: None,
+                lambda _callback: None,
+                lambda _callback: None,
+            ),
+        )
+
+        set_thread_tool_whitelist({"memory"})
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                blocked = pool.submit(
+                    propagate_context_to_thread(
+                        lambda: get_pre_tool_call_block_message("terminal", {})
+                    )
+                ).result()
+            assert blocked is not None
+            assert "terminal" in blocked
+        finally:
+            clear_thread_tool_whitelist()
+
 
 # ── TestPluginContext ──────────────────────────────────────────────────────
 

@@ -43,11 +43,17 @@ def _make_bundle_yaml(
     return path
 
 
-def _make_skill(skills_dir: Path, name: str, body: str = "Do the thing.") -> Path:
+def _make_skill(
+    skills_dir: Path,
+    name: str,
+    body: str = "Do the thing.",
+    frontmatter_extra: str = "",
+) -> Path:
     skill_dir = skills_dir / name
     skill_dir.mkdir(parents=True, exist_ok=True)
     (skill_dir / "SKILL.md").write_text(
-        f"---\nname: {name}\ndescription: Description for {name}\n---\n\n# {name}\n\n{body}\n"
+        f"---\nname: {name}\ndescription: Description for {name}\n"
+        f"{frontmatter_extra}---\n\n# {name}\n\n{body}\n"
     )
     return skill_dir
 
@@ -144,6 +150,35 @@ class TestResolveBundleCommandKey:
 
 
 class TestBuildBundleInvocationMessage:
+    def test_returns_intersection_of_loaded_skill_tool_policies(self, bundles_env):
+        bundles_dir, skills_dir = bundles_env
+        _make_skill(
+            skills_dir,
+            "skill-a",
+            frontmatter_extra="allowed-tools: [terminal, web_search]\n",
+        )
+        _make_skill(
+            skills_dir,
+            "skill-b",
+            frontmatter_extra="allowed-tools: [web_search, browser]\n",
+        )
+        _make_skill(skills_dir, "unrestricted")
+        _make_bundle_yaml(
+            bundles_dir,
+            "combo",
+            ["skill-a", "skill-b", "unrestricted"],
+        )
+        scan_bundles()
+
+        result = build_bundle_invocation_message(
+            "/combo", include_allowed_tools=True
+        )
+        assert result is not None
+        _msg, loaded, missing, allowed_tools = result
+        assert loaded == ["skill-a", "skill-b", "unrestricted"]
+        assert missing == []
+        assert allowed_tools == ["web_search"]
+
     def test_loads_all_skills(self, bundles_env):
         bundles_dir, skills_dir = bundles_env
         _make_skill(skills_dir, "skill-a", body="Skill A content.")

@@ -34,6 +34,7 @@ so plugin-defined tools appear alongside the built-in tools.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib.metadata
 import importlib.util
 import inspect
@@ -2095,7 +2096,13 @@ def has_hook(hook_name: str) -> bool:
     return get_plugin_manager().has_hook(hook_name)
 
 
-_thread_tool_whitelist = threading.local()
+_tool_whitelist_allowed: contextvars.ContextVar[Optional[frozenset[str]]] = (
+    contextvars.ContextVar("hermes_tool_whitelist_allowed", default=None)
+)
+_tool_whitelist_deny_fmt: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "hermes_tool_whitelist_deny_fmt",
+    default="Tool '{tool_name}' denied: not in this thread's tool whitelist",
+)
 
 
 @dataclass(frozen=True)
@@ -2109,12 +2116,23 @@ def set_thread_tool_whitelist(
     allowed: Optional[Set[str]],
     deny_msg_fmt: str = "Tool '{tool_name}' denied: not in this thread's tool whitelist",
 ) -> None:
-    _thread_tool_whitelist.allowed = allowed
-    _thread_tool_whitelist.fmt = deny_msg_fmt
+    """Restrict tool dispatch in this execution context.
+
+    Context variables preserve the old thread-isolation contract while also
+    following Hermes' explicit context propagation into concurrent tool
+    workers.  A plain new thread still starts unrestricted.
+    """
+    _tool_whitelist_allowed.set(
+        None if allowed is None else frozenset(allowed)
+    )
+    _tool_whitelist_deny_fmt.set(deny_msg_fmt)
 
 
 def clear_thread_tool_whitelist() -> None:
-    _thread_tool_whitelist.allowed = None
+    _tool_whitelist_allowed.set(None)
+    _tool_whitelist_deny_fmt.set(
+        "Tool '{tool_name}' denied: not in this thread's tool whitelist"
+    )
 
 
 def _get_pre_tool_call_directive_details(
@@ -2153,9 +2171,9 @@ def _get_pre_tool_call_directive_details(
     The first valid directive wins. Invalid or irrelevant hook return values
     are silently ignored so existing observer-only hooks are unaffected.
     """
-    allowed = getattr(_thread_tool_whitelist, "allowed", None)
+    allowed = _tool_whitelist_allowed.get()
     if allowed is not None and tool_name not in allowed:
-        fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
+        fmt = _tool_whitelist_deny_fmt.get()
         return _PreToolCallDirective(
             action="block",
             message=fmt.format(tool_name=tool_name),

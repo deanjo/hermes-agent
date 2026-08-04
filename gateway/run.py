@@ -5313,7 +5313,22 @@ class TurnRunner:
                 _conversation_kwargs["moa_config"] = ctx.moa_config
             if _persist_user_timestamp_override is not None:
                 _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
-            result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
+            from hermes_cli.plugins import (
+                clear_thread_tool_whitelist,
+                set_thread_tool_whitelist,
+            )
+
+            set_thread_tool_whitelist(
+                None
+                if ctx.skill_allowed_tools is None
+                else set(ctx.skill_allowed_tools)
+            )
+            try:
+                result = agent.run_conversation(
+                    _api_run_message, **_conversation_kwargs
+                )
+            finally:
+                clear_thread_tool_whitelist()
         finally:
             unregister_gateway_notify(_approval_session_key)
             # Cancel any pending clarify entries so blocked agent
@@ -15379,10 +15394,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     bundle_result = build_bundle_invocation_message(
                         bundle_key, user_instruction, task_id=_quick_key,
                         platform=_bundle_plat,
+                        include_allowed_tools=True,
                     )
                     if bundle_result:
-                        msg, _loaded, missing = bundle_result
+                        msg, _loaded, missing, _bundle_allowed_tools = bundle_result
                         event.text = msg
+                        event.metadata["skill_allowed_tools"] = (
+                            _bundle_allowed_tools
+                        )
                         _bundle_handled = True
                         if missing:
                             logger.info(
@@ -15398,6 +15417,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 from agent.skill_commands import (
                     get_skill_commands,
                     build_skill_invocation_message,
+                    combine_skill_allowed_tools,
                     resolve_skill_command_key,
                 )
                 skill_cmds = get_skill_commands()
@@ -15461,6 +15481,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         if stacked_result:
                             msg, _loaded, _missing = stacked_result
                             event.text = msg
+                            event.metadata["skill_allowed_tools"] = (
+                                combine_skill_allowed_tools(
+                                    skill_cmds.get(key, {}).get("allowed_tools")
+                                    for key in [cmd_key, *extra_keys]
+                                )
+                            )
                             # Fall through to normal message processing
                         else:
                             return f"Failed to load stacked skills for /{command}."
@@ -15470,6 +15496,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         )
                         if msg:
                             event.text = msg
+                            event.metadata["skill_allowed_tools"] = skill_cmds[
+                                cmd_key
+                            ].get("allowed_tools")
                             # Fall through to normal message processing with skill content
                 else:
                     # Not an active skill — check if it's a known-but-disabled or
@@ -17393,6 +17422,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 event_message_id=self._reply_anchor_for_event(event),
                 channel_prompt=event.channel_prompt,
                 moa_config=getattr(event, "_moa_config", None),
+                skill_allowed_tools=event.metadata.get("skill_allowed_tools"),
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
                 message_type=event.message_type,
@@ -23866,6 +23896,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
         moa_config: Optional[dict] = None,
+        skill_allowed_tools: Optional[List[str]] = None,
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
         message_type: Optional[str] = None,
@@ -23885,6 +23916,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key, run_generation=run_generation,
                 _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
                 channel_prompt=channel_prompt, moa_config=moa_config,
+                skill_allowed_tools=skill_allowed_tools,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
                 message_type=message_type,
@@ -23897,6 +23929,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key, run_generation=run_generation,
                 _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
                 channel_prompt=channel_prompt, moa_config=moa_config,
+                skill_allowed_tools=skill_allowed_tools,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
                 message_type=message_type,
@@ -24019,6 +24052,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
         moa_config: Optional[dict] = None,
+        skill_allowed_tools: Optional[List[str]] = None,
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
         message_type: Optional[str] = None,
@@ -24037,6 +24071,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
+            if skill_allowed_tools is not None:
+                blocked = (
+                    "Skill execution stopped: its allowed-tools policy cannot "
+                    "be enforced through remote proxy mode."
+                )
+                return {
+                    "final_response": blocked,
+                    "messages": [
+                        {"role": "user", "content": message},
+                        {"role": "assistant", "content": blocked},
+                    ],
+                    "api_calls": 0,
+                    "tools": [],
+                    "completed": False,
+                    "history_offset": len(history),
+                    "session_id": session_id,
+                    "response_previewed": False,
+                    "turn_exit_reason": "skill_tool_policy_unenforceable",
+                }
             return await self._run_agent_via_proxy(
                 message=message,
                 context_prompt=context_prompt,
@@ -24304,6 +24357,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id,
             moa_config=moa_config,
+            skill_allowed_tools=skill_allowed_tools,
             persist_user_message=persist_user_message,
             persist_user_timestamp=persist_user_timestamp,
         )

@@ -10,6 +10,7 @@ import tools.skills_tool as skills_tool_module
 from agent.skill_commands import (
     build_preloaded_skills_prompt,
     build_skill_invocation_message,
+    combine_skill_allowed_tools,
     resolve_skill_command_key,
     scan_skill_commands,
 )
@@ -51,6 +52,42 @@ def _symlink_category(skills_dir: Path, linked_root: Path, category: str) -> Pat
 
 
 class TestScanSkillCommands:
+
+    def test_preserves_allowed_tools_missing_empty_and_named_lists(self, tmp_path):
+        """Slash metadata distinguishes no policy from an explicit empty one."""
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "ordinary-skill")
+            _make_skill(
+                tmp_path,
+                "clarify-skill",
+                frontmatter_extra="allowed-tools: []\n",
+            )
+            _make_skill(
+                tmp_path,
+                "limited-skill",
+                frontmatter_extra=(
+                    "allowed-tools: [terminal, web_search, terminal]\n"
+                ),
+            )
+            result = scan_skill_commands()
+
+        assert result["/ordinary-skill"]["allowed_tools"] is None
+        assert result["/clarify-skill"]["allowed_tools"] == []
+        assert result["/limited-skill"]["allowed_tools"] == [
+            "terminal",
+            "web_search",
+        ]
+
+    def test_stacked_skill_policies_intersect_without_widening(self):
+        assert combine_skill_allowed_tools([None, ["terminal", "web_search"]]) == [
+            "terminal",
+            "web_search",
+        ]
+        assert combine_skill_allowed_tools(
+            [["terminal", "web_search"], ["web_search", "browser"]]
+        ) == ["web_search"]
+        assert combine_skill_allowed_tools([["terminal"], []]) == []
+        assert combine_skill_allowed_tools([None, None]) is None
 
 
 
@@ -633,6 +670,5 @@ class TestStackedSkillCommands:
         assert loaded == ["skill-a"]
         assert missing == ["gone"]
         assert "Skills missing (skipped): gone" in msg
-
 
 

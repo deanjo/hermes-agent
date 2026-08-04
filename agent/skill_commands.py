@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from hermes_constants import display_hermes_home
 from agent.skill_preprocessing import (
@@ -25,6 +25,75 @@ _skill_commands_platform: Optional[str] = None
 # Patterns for sanitizing skill names into clean hyphen-separated slugs.
 _SKILL_INVALID_CHARS = re.compile(r"[^a-z0-9-]")
 _SKILL_MULTI_HYPHEN = re.compile(r"-{2,}")
+
+
+def _normalize_allowed_tools(frontmatter: Dict[str, Any]) -> Optional[list[str]]:
+    """Preserve a skill's per-turn tool allowlist from frontmatter.
+
+    ``None`` means the field was not declared and therefore adds no runtime
+    restriction.  An explicit empty list remains ``[]`` so callers can
+    distinguish it from the missing-field case.
+    """
+    if "allowed-tools" not in frontmatter:
+        return None
+
+    raw_allowed = frontmatter.get("allowed-tools")
+    if not isinstance(raw_allowed, list):
+        return None
+
+    normalized: list[str] = []
+    for item in raw_allowed:
+        if not isinstance(item, str):
+            continue
+        tool_name = item.strip()
+        if tool_name and tool_name not in normalized:
+            normalized.append(tool_name)
+    return normalized
+
+
+def combine_skill_allowed_tools(
+    policies: Iterable[Optional[list[str]]],
+) -> Optional[list[str]]:
+    """Combine active skill policies without widening any declared policy.
+
+    Skills that omit ``allowed-tools`` add no restriction.  When two or more
+    skills declare it, only their intersection is safe for a stacked or bundle
+    invocation.  An explicit empty list therefore blocks every tool.
+    """
+    restricted = [list(policy) for policy in policies if policy is not None]
+    if not restricted:
+        return None
+
+    combined = list(dict.fromkeys(restricted[0]))
+    for policy in restricted[1:]:
+        allowed = set(policy)
+        combined = [tool_name for tool_name in combined if tool_name in allowed]
+    return combined
+
+
+def _loaded_skill_allowed_tools(
+    loaded_skill: dict[str, Any],
+    skill_dir: Path | None,
+) -> Optional[list[str]]:
+    """Read ``allowed-tools`` from the exact skill payload that was loaded."""
+    try:
+        from tools.skills_tool import _parse_frontmatter
+
+        content = ""
+        if skill_dir is not None:
+            skill_md = skill_dir / "SKILL.md"
+            if skill_md.is_file():
+                content = skill_md.read_text(encoding="utf-8")
+        if not content:
+            content = str(
+                loaded_skill.get("raw_content")
+                or loaded_skill.get("content")
+                or ""
+            )
+        frontmatter, _ = _parse_frontmatter(content)
+        return _normalize_allowed_tools(frontmatter)
+    except Exception:
+        return None
 
 # ---------------------------------------------------------------------------
 # Skill-scaffolding markers and the canonical extractor.
@@ -457,6 +526,7 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
                     _skill_commands[cmd_key] = {
                         "name": name,
                         "description": description or f"Invoke the {name} skill",
+                        "allowed_tools": _normalize_allowed_tools(frontmatter),
                         "skill_md_path": str(skill_md),
                         "skill_dir": str(skill_md.parent),
                     }
