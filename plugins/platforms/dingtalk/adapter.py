@@ -27,8 +27,8 @@ Configuration in config.yaml:
 """
 
 import asyncio
-import json
 import logging
+import mimetypes
 import os
 import re
 import traceback
@@ -94,73 +94,74 @@ except Exception:
     open_api_models = None
     tea_util_models = None
 
+from .delivery_gate import blocked_send_result  # H1 治理第 5 项 · 出站闸门
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import MessageDeduplicator, compile_mention_patterns
+from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
     SendResult,
+    cache_media_bytes,
 )
 
-from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
-from agent.secret_scope import get_secret as _scoped_get_secret
-
-
-def _get_scoped_secret(name, default=None):
-    """Scope-aware credential read with the default-profile startup fallback.
-
-    Secondary profiles construct their adapters under a profile secret
-    scope -- the scope is authoritative and a scoped miss returns ``default``
-    (no cross-profile borrow from ``os.environ``, which may hold another
-    profile's value). The DEFAULT profile's adapter constructs and sends
-    *unscoped* under multiplexing, where a bare ``get_secret`` would raise
-    ``UnscopedSecretError`` and crash this path; there ``os.environ`` is that
-    profile's own value, so fall back to it. Same pattern as the Slack
-    ``SLACK_APP_TOKEN`` read (#59739) and
-    ``gateway/platforms/whatsapp_common.py::_get_wsecret``.
-    """
-    try:
-        val = _scoped_get_secret(name, default)
-    except _UnscopedSecretError:
-        val = os.getenv(name)
-    return val if val is not None else default
-
+try:
+    from .incoming import make_incoming_handler
+    from .markdown import normalize_markdown
+    from .media import extract_media
+    from .mentions import compile_mention_patterns, is_user_allowed, load_allowed_users, mention_meta_line, should_process_message, stamp_group_text
+    from .text import extract_text
+    from .plugin_setup import _apply_yaml_config, _is_connected, _standalone_send, interactive_setup
+    from .reply_context import (
+        _forwarded_chat_text_from_raw,
+        _get_replied_file_content,
+        _is_placeholder_text,
+        _log_forward_diag,
+        build_reply_kwargs,
+    )
+    from .task_binding import resolve_gateway_profile, resolve_task_binding
+    from .task_binding import restore_h1_binding, set_h1_dispatch_scope, mark_h1_turn_delivered, h1_turn_meta_lines, is_h1_failure_receipt
+except ImportError:
+    import sys
+    from pathlib import Path
+    _MODULE_DIR = str(Path(__file__).resolve().parent)
+    if _MODULE_DIR not in sys.path: sys.path.insert(0, _MODULE_DIR)
+    from incoming import make_incoming_handler  # type: ignore
+    from markdown import normalize_markdown  # type: ignore
+    from media import extract_media  # type: ignore
+    from mentions import compile_mention_patterns, is_user_allowed, load_allowed_users, mention_meta_line, should_process_message, stamp_group_text  # type: ignore
+    from text import extract_text  # type: ignore
+    from plugin_setup import _apply_yaml_config, _is_connected, _standalone_send, interactive_setup  # type: ignore
+    from reply_context import (  # type: ignore
+        _forwarded_chat_text_from_raw,
+        _get_replied_file_content,
+        _is_placeholder_text,
+        _log_forward_diag,
+        build_reply_kwargs,
+    )
+    from task_binding import resolve_gateway_profile, resolve_task_binding  # type: ignore
+    from task_binding import restore_h1_binding, set_h1_dispatch_scope, mark_h1_turn_delivered, h1_turn_meta_lines, is_h1_failure_receipt  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+# Keep the official module-level handler entry available for Core callers and
+# tests.  connect() still builds a fresh class after optional lazy dependency
+# loading, so this compatibility alias does not interfere with that path.
+_IncomingHandler = make_incoming_handler(
+    dingtalk_stream=dingtalk_stream,
+    dingtalk_stream_available=DINGTALK_STREAM_AVAILABLE,
+    chatbot_message_cls=ChatbotMessage,
+    ack_message_cls=AckMessage,
+    logger=logger,
+    log_forward_diag=_log_forward_diag,
+)
+
 
 MAX_MESSAGE_LENGTH = 20000
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 _SESSION_WEBHOOKS_MAX = 500
 _DINGTALK_WEBHOOK_RE = re.compile(r'^https://(?:api|oapi)\.dingtalk\.com/')
-
-# DingTalk message type → runtime content type
-DINGTALK_TYPE_MAPPING = {
-    "picture": "image",
-    "voice": "audio",
-}
-
-# File extension → MIME type mapping for DingTalk file/image messages.
-# Image MIME types (image/*) are used below in _extract_media to classify
-# incoming msgtype='image' payloads as MessageType.PHOTO (not DOCUMENT).
-EXT_MAP = {
-    "pdf": "application/pdf",
-    "png": "image/png",
-    "jpg": "image/jpeg",
-    "jpeg": "image/jpeg",
-    "gif": "image/gif",
-    "webp": "image/webp",
-    "doc": "application/msword",
-    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "xls": "application/vnd.ms-excel",
-    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "md": "text/markdown",
-    "txt": "text/plain",
-    "csv": "text/csv",
-    "zip": "application/zip",
-    "mp4": "video/mp4",
-}
-
+_TASK_BINDING_CLARIFICATION = "我没有找到有效的任务绑定。请用“#任务 board/task 你的问题”重试，例如：#任务 agong/t_deadbeef 联系人为什么没显示。"
 
 def check_dingtalk_requirements() -> bool:
     """Check if DingTalk dependencies are available and configured.
@@ -190,10 +191,9 @@ def check_dingtalk_requirements() -> bool:
         httpx = _httpx
         DINGTALK_STREAM_AVAILABLE = True
         HTTPX_AVAILABLE = True
-    if not os.getenv("DINGTALK_CLIENT_ID") or not _get_scoped_secret("DINGTALK_CLIENT_SECRET"):
+    if not os.getenv("DINGTALK_CLIENT_ID") or not os.getenv("DINGTALK_CLIENT_SECRET"):
         return False
     return True
-
 
 class DingTalkAdapter(BasePlatformAdapter):
     """DingTalk chatbot adapter using Stream Mode.
@@ -237,7 +237,7 @@ class DingTalkAdapter(BasePlatformAdapter):
         self._client_id: str = extra.get("client_id") or os.getenv(
             "DINGTALK_CLIENT_ID", ""
         )
-        self._client_secret: str = extra.get("client_secret") or _get_scoped_secret(
+        self._client_secret: str = extra.get("client_secret") or os.getenv(
             "DINGTALK_CLIENT_SECRET", ""
         )
 
@@ -245,8 +245,8 @@ class DingTalkAdapter(BasePlatformAdapter):
         # Mention state is the structured ``is_in_at_list`` attribute from the
         # dingtalk-stream SDK (set from the callback's ``isInAtList`` flag),
         # not text parsing.
-        self._mention_patterns: List[re.Pattern] = self._compile_mention_patterns()
-        self._allowed_users: Set[str] = self._load_allowed_users()
+        self._mention_patterns: List[re.Pattern] = compile_mention_patterns(extra, logger, self.name)
+        self._allowed_users: Set[str] = load_allowed_users(extra)
 
         self._stream_client: Any = None
         self._stream_task: Optional[asyncio.Task] = None
@@ -281,6 +281,31 @@ class DingTalkAdapter(BasePlatformAdapter):
         # Track fire-and-forget emoji/reaction coroutines so Python's GC
         # doesn't drop them mid-flight, and we can cancel them on disconnect.
         self._bg_tasks: Set[asyncio.Task] = set()
+        self._gateway_profile: Optional[str] = resolve_gateway_profile()  # owning multiplex profile
+
+    # -- Official adapter compatibility surface ---------------------------
+
+    def _is_user_allowed(self, sender_id: str, sender_staff_id: str) -> bool:
+        return is_user_allowed(self._allowed_users, sender_id, sender_staff_id)
+
+    def _message_matches_mention_patterns(self, text: str) -> bool:
+        return bool(text) and any(pattern.search(text) for pattern in self._mention_patterns)
+
+    def _should_process_message(
+        self,
+        message: "ChatbotMessage",
+        text: str,
+        is_group: bool,
+        chat_id: str,
+    ) -> bool:
+        return should_process_message(
+            extra=self.config.extra or {},
+            mention_patterns=self._mention_patterns,
+            message=message,
+            text=text,
+            is_group=is_group,
+            chat_id=chat_id,
+        )
 
     # -- Connection lifecycle -----------------------------------------------
 
@@ -293,14 +318,10 @@ class DingTalkAdapter(BasePlatformAdapter):
             )
             return False
         if not HTTPX_AVAILABLE:
-            logger.warning(
-                "[%s] httpx not installed. Run: pip install httpx", self.name
-            )
+            logger.warning("[%s] httpx not installed. Run: pip install httpx", self.name)
             return False
         if not self._client_id or not self._client_secret:
-            logger.warning(
-                "[%s] DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET required", self.name
-            )
+            logger.warning("[%s] DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET required", self.name)
             return False
 
         try:
@@ -337,7 +358,15 @@ class DingTalkAdapter(BasePlatformAdapter):
 
             # Capture the current event loop for cross-thread dispatch
             loop = asyncio.get_running_loop()
-            handler = _IncomingHandler(self, loop)
+            handler_cls = make_incoming_handler(
+                dingtalk_stream=dingtalk_stream,
+                dingtalk_stream_available=DINGTALK_STREAM_AVAILABLE,
+                chatbot_message_cls=ChatbotMessage,
+                ack_message_cls=AckMessage,
+                logger=logger,
+                log_forward_diag=_log_forward_diag,
+            )
+            handler = handler_cls(self, loop)
             self._stream_client.register_callback_handler(
                 dingtalk_stream.ChatbotMessage.TOPIC, handler
             )
@@ -435,130 +464,6 @@ class DingTalkAdapter(BasePlatformAdapter):
         self._dedup.clear()
         logger.info("[%s] Disconnected", self.name)
 
-    # -- Group gating --------------------------------------------------------
-
-    def _dingtalk_require_mention(self) -> bool:
-        """Return whether group chats should require an explicit bot trigger."""
-        configured = self.config.extra.get("require_mention")
-        if configured is not None:
-            if isinstance(configured, str):
-                return configured.lower() in {"true", "1", "yes", "on"}
-            return bool(configured)
-        return os.getenv("DINGTALK_REQUIRE_MENTION", "false").lower() in {"true", "1", "yes", "on"}
-
-    def _dingtalk_free_response_chats(self) -> Set[str]:
-        raw = self.config.extra.get("free_response_chats")
-        if raw is None:
-            raw = os.getenv("DINGTALK_FREE_RESPONSE_CHATS", "")
-        if isinstance(raw, list):
-            return {str(part).strip() for part in raw if str(part).strip()}
-        return {part.strip() for part in str(raw).split(",") if part.strip()}
-
-    def _dingtalk_allowed_chats(self) -> Set[str]:
-        """Return the whitelist of group chat IDs the bot will respond in.
-
-        When non-empty, group messages from chats NOT in this set are silently
-        ignored — even if the bot is @mentioned.  DMs are never filtered.
-        Empty set means no restriction (fully backward compatible).
-        """
-        raw = self.config.extra.get("allowed_chats") if self.config.extra else None
-        if raw is None:
-            raw = os.getenv("DINGTALK_ALLOWED_CHATS", "")
-        if isinstance(raw, list):
-            return {str(part).strip() for part in raw if str(part).strip()}
-        return {part.strip() for part in str(raw).split(",") if part.strip()}
-
-    def _compile_mention_patterns(self) -> List[re.Pattern]:
-        """Compile optional regex wake-word patterns for group triggers."""
-        patterns = self.config.extra.get("mention_patterns") if self.config.extra else None
-        if patterns is None:
-            raw = os.getenv("DINGTALK_MENTION_PATTERNS", "").strip()
-            if raw:
-                try:
-                    loaded = json.loads(raw)
-                except Exception:
-                    loaded = [part.strip() for part in raw.splitlines() if part.strip()]
-                    if not loaded:
-                        loaded = [part.strip() for part in raw.split(",") if part.strip()]
-                patterns = loaded
-
-        if patterns is None:
-            # Parity with the historical inline implementation: return before
-            # evaluating ``self.name`` (avoids touching adapter attributes on
-            # the no-patterns path).
-            return []
-
-        return compile_mention_patterns(
-            patterns,
-            log_prefix=self.name,
-            platform_label="dingtalk",
-            display_label="DingTalk",
-            logger_=logger,
-        )
-
-    def _load_allowed_users(self) -> Set[str]:
-        """Load allowed-users list from config.extra or env var.
-
-        IDs are matched case-insensitively against the sender's ``staff_id`` and
-        ``sender_id``. A wildcard ``*`` disables the check.
-        """
-        raw = self.config.extra.get("allowed_users") if self.config.extra else None
-        if raw is None:
-            raw = os.getenv("DINGTALK_ALLOWED_USERS", "")
-        if isinstance(raw, list):
-            items = [str(part).strip() for part in raw if str(part).strip()]
-        else:
-            items = [part.strip() for part in str(raw).split(",") if part.strip()]
-        return {item.lower() for item in items}
-
-    def _is_user_allowed(self, sender_id: str, sender_staff_id: str) -> bool:
-        if not self._allowed_users or "*" in self._allowed_users:
-            return True
-        candidates = {(sender_id or "").lower(), (sender_staff_id or "").lower()}
-        candidates.discard("")
-        return bool(candidates & self._allowed_users)
-
-    def _message_mentions_bot(self, message: "ChatbotMessage") -> bool:
-        """True if the bot was @-mentioned in a group message.
-
-        dingtalk-stream sets ``is_in_at_list`` on the incoming ChatbotMessage
-        when the bot is addressed via @-mention.
-        """
-        return bool(getattr(message, "is_in_at_list", False))
-
-    def _message_matches_mention_patterns(self, text: str) -> bool:
-        if not text or not self._mention_patterns:
-            return False
-        return any(pattern.search(text) for pattern in self._mention_patterns)
-
-    def _should_process_message(self, message: "ChatbotMessage", text: str, is_group: bool, chat_id: str) -> bool:
-        """Apply DingTalk group trigger rules.
-
-        DMs remain unrestricted (subject to ``allowed_users`` which is enforced
-        earlier). Group messages are accepted when:
-        - the chat passes the ``allowed_chats`` whitelist (when set)
-        - the chat is explicitly allowlisted in ``free_response_chats``
-        - ``require_mention`` is disabled
-        - the bot is @mentioned (``is_in_at_list``)
-        - the text matches a configured regex wake-word pattern
-
-        When ``allowed_chats`` is non-empty, it acts as a hard gate — messages
-        from any group chat not in the list are ignored regardless of the
-        other rules.
-        """
-        if not is_group:
-            return True
-        allowed = self._dingtalk_allowed_chats()
-        if allowed and chat_id and chat_id not in allowed:
-            return False
-        if chat_id and chat_id in self._dingtalk_free_response_chats():
-            return True
-        if not self._dingtalk_require_mention():
-            return True
-        if self._message_mentions_bot(message):
-            return True
-        return self._message_matches_mention_patterns(text)
-
     def _spawn_bg(self, coro) -> None:
         """Start a fire-and-forget coroutine and track it for cleanup."""
         task = asyncio.create_task(coro)
@@ -598,12 +503,9 @@ class DingTalkAdapter(BasePlatformAdapter):
                 )
 
     def _fire_done_reaction(self, chat_id: str) -> None:
-        """Swap 🤔Thinking → 🥳Done on the original user message.
-
-        Idempotent per chat_id — safe to call from segment-break flushes
-        and final-done flushes without double-firing.
-        """
-        if chat_id in self._done_emoji_fired:
+        """Swap 🤔Thinking → 🥳Done (idempotent per chat).  B4: never fire
+        Done on a turn whose final reply is a stamped failure receipt."""
+        if chat_id in self._done_emoji_fired or is_h1_failure_receipt():
             return
         self._done_emoji_fired.add(chat_id)
         msg = self._message_contexts.get(chat_id)
@@ -643,27 +545,54 @@ class DingTalkAdapter(BasePlatformAdapter):
         sender_id = getattr(message, "sender_id", "") or ""
         sender_nick = getattr(message, "sender_nick", "") or sender_id
         sender_staff_id = getattr(message, "sender_staff_id", "") or ""
+        # R9 #9 (D10): with neither id the task-state key is shared by every
+        # anonymous sender — natural intake must fail closed (never create or
+        # consume a pending, never restore a shared binding). Intake-eligible
+        # text gets an honest error and stops (R5 I1); other messages flow on.
+        has_stable_sender = bool((sender_id or "").strip() or (sender_staff_id or "").strip())
 
         chat_id = conversation_id or sender_id
         chat_type = "group" if is_group else "dm"
 
         # Allowed-users gate (applies to both DM and group)
-        if not self._is_user_allowed(sender_id, sender_staff_id):
+        if not is_user_allowed(self._allowed_users, sender_id, sender_staff_id):
             logger.debug(
-                "[%s] Dropping message from non-allowlisted user staff_id=%s sender_id=%s",
-                self.name, sender_staff_id, sender_id,
+                "[%s] Dropping message from non-allowlisted user has_staff_id=%s has_sender_id=%s",
+                self.name, bool(sender_staff_id), bool(sender_id),
             )
             return
+
+        forwarded_chat_text = _forwarded_chat_text_from_raw(
+            getattr(message, "_hermes_raw_data", None)
+        )
+        forwarded_chat_gate_text = _forwarded_chat_text_from_raw(
+            getattr(message, "_hermes_raw_data", None),
+            include_senders=False,
+        )
 
         # Group mention/pattern gate.  DMs pass through unconditionally.
         # We need the message text for regex wake-word matching; extract it
         # early but don't consume the rest of the pipeline until after the
         # gate decides whether to process.
         _early_text = self._extract_text(message) or ""
-        if not self._should_process_message(message, _early_text, is_group, chat_id):
+        gate_text = (
+            forwarded_chat_gate_text
+            if forwarded_chat_gate_text and (not _early_text or _is_placeholder_text(_early_text))
+            else f"{_early_text}\n{forwarded_chat_gate_text}".strip()
+            if forwarded_chat_gate_text
+            else _early_text
+        )
+        if not should_process_message(
+            extra=self.config.extra or {},
+            mention_patterns=self._mention_patterns,
+            message=message,
+            text=gate_text,
+            is_group=is_group,
+            chat_id=chat_id,
+        ):
             logger.debug(
-                "[%s] Dropping group message that failed mention gate message_id=%s chat_id=%s",
-                self.name, msg_id, chat_id,
+                "[%s] Dropping group message that failed mention gate has_message_id=%s has_chat_id=%s",
+                self.name, bool(msg_id), bool(chat_id),
             )
             return
 
@@ -696,14 +625,38 @@ class DingTalkAdapter(BasePlatformAdapter):
 
         # Extract text content
         text = self._extract_text(message)
+        if forwarded_chat_text:
+            text = (
+                forwarded_chat_text
+                if not text or _is_placeholder_text(text)
+                else f"{text}\n\n{forwarded_chat_text}"
+            )
 
         # Determine message type and build media list
-        msg_type, media_urls, media_types = self._extract_media(message)
+        msg_type, media_urls, media_types = extract_media(message, MessageType)
+        _log_forward_diag(
+            "after_extract",
+            {
+                "msgtype": getattr(message, "message_type", "") or "",
+                "text": {"content": text or ""},
+                "content": {"summary": "", "chatRecord": []},
+                "media": {"count": len(media_urls), "types": list(media_types)},
+            },
+        )
 
         if not text and not media_urls:
             logger.debug("[%s] Empty message, skipping", self.name)
             return
 
+        task_binding = None
+        if (text or "").lstrip().startswith("#任务"):
+            parsed_task_message = await resolve_task_binding(
+                self, text or "", chat_id=chat_id, message_id=msg_id,
+                clarification=_TASK_BINDING_CLARIFICATION,
+            )
+            if parsed_task_message is None:
+                return
+            task_binding, text = parsed_task_message.binding, parsed_task_message.message_text
         source = self.build_source(
             chat_id=chat_id,
             chat_name=getattr(message, "conversation_title", None),
@@ -711,9 +664,29 @@ class DingTalkAdapter(BasePlatformAdapter):
             user_id=sender_id,
             user_name=sender_nick,
             user_id_alt=sender_staff_id if sender_staff_id else None,
+            message_id=msg_id,
         )
-
-        # Parse timestamp
+        if task_binding:  # build_source() rejects the Kanban kwargs — stamp directly.
+            source.board_slug, source.task_id = task_binding.board_slug, task_binding.task_id
+        # V2 thin gate (D3): slash / #任务 already short-circuited above;
+        # the classifier bridge and intake gate are gone.  With the feature
+        # flag off the message passes through byte-compatibly (same as V1).
+        if (self.config.extra or {}).get("natural_task_intake") is True:
+            # Anonymous senders skipped (log only); dispatch scope set for
+            # every gated message; restore + meta apply to natural content.
+            if not has_stable_sender:
+                logger.warning("[%s] Message skipped: no stable sender identity", self.name)
+                return
+            set_h1_dispatch_scope(source=source, text=text, message_id=msg_id)
+            if task_binding is None and not (text or "").lstrip().startswith("/"):
+                source = await restore_h1_binding(self, source)
+                meta_lines = h1_turn_meta_lines(
+                    self, chat_id=chat_id, sender_user=sender_id or sender_staff_id, msg_id=msg_id
+                )
+                if meta_lines:
+                    text = f"{text}\n\n" + "\n".join(meta_lines) if text else "\n".join(meta_lines)
+        if is_group and not (text or "").lstrip().startswith("/"):
+            text = stamp_group_text(text, sender_nick, mention_meta_line(message, self.config.extra or {}))
         create_at = getattr(message, "create_at", None)
         try:
             timestamp = (
@@ -723,6 +696,17 @@ class DingTalkAdapter(BasePlatformAdapter):
             )
         except (ValueError, OSError, TypeError):
             timestamp = datetime.now(tz=timezone.utc)
+        # DingTalk may identify a quoted message without returning its text.
+        # Fail closed here so an internal sentinel never reaches the model.
+        reply_kwargs = build_reply_kwargs(message)
+        if reply_kwargs.get("reply_to_text") == "\x00__HERMES_REPLY_ORIGINAL_UNAVAILABLE__\x00":
+            await self.send(
+                chat_id,
+                "我暂时拿不到你引用消息的原文。请把关键原文贴在消息里，或重新描述要我处理的内容。",
+                reply_to=msg_id,
+                metadata={"delivery_class": "business_error"},
+            )
+            return
 
         event = MessageEvent(
             text=text,
@@ -733,252 +717,28 @@ class DingTalkAdapter(BasePlatformAdapter):
             media_urls=media_urls,
             media_types=media_types,
             timestamp=timestamp,
+            **reply_kwargs,
         )
 
         logger.debug(
-            "[%s] Message from %s in %s: %s",
+            "[%s] Message accepted chat_type=%s text_len=%d media_count=%d",
             self.name,
-            sender_nick,
-            chat_id[:20] if chat_id else "?",
-            text[:80] if text else "(media)",
+            chat_type,
+            len(text or ""),
+            len(media_urls),
         )
         await self.handle_message(event)
 
     @staticmethod
     def _extract_text(message: "ChatbotMessage") -> str:
-        """Extract plain text from a DingTalk chatbot message.
-
-        Handles both legacy and current dingtalk-stream SDK payload shapes:
-          * legacy: ``message.text`` was a dict ``{"content": "..."}``
-          * >= 0.20: ``message.text`` is a ``TextContent`` dataclass whose
-            ``__str__`` returns ``"TextContent(content=...)"`` — never fall
-            back to ``str(text)`` without extracting ``.content`` first.
-          * rich text moved from ``message.rich_text`` (list) to
-            ``message.rich_text_content.rich_text_list`` (list of dicts).
-        """
-        text = getattr(message, "text", None) or ""
-
-        # Handle TextContent object (SDK style)
-        if hasattr(text, "content"):
-            content = (text.content or "").strip()
-        elif isinstance(text, dict):
-            content = text.get("content", "").strip()
-        else:
-            content = str(text).strip()
-
-        if not content:
-            rich_text = getattr(message, "rich_text_content", None) or getattr(
-                message, "rich_text", None
-            )
-            if rich_text:
-                rich_list = getattr(rich_text, "rich_text_list", None) or rich_text
-                if isinstance(rich_list, list):
-                    parts = []
-                    for item in rich_list:
-                        if isinstance(item, dict):
-                            t = item.get("text") or item.get("content") or ""
-                            if t:
-                                parts.append(t)
-                        elif hasattr(item, "text") and item.text:
-                            parts.append(item.text)
-                    content = " ".join(parts).strip()
-
-        # Fallback: audio message → use recognition text
-        if not content:
-            msg_type = getattr(message, "message_type", "")
-            if msg_type == "audio":
-                extensions = getattr(message, "extensions", {}) or {}
-                audio_content = extensions.get("content", {})
-                if isinstance(audio_content, dict):
-                    recognition = audio_content.get("recognition", "")
-                    if recognition:
-                        content = recognition.strip()
-
-        # Fallback: file message → use fileName as text
-        if not content:
-            msg_type = getattr(message, "message_type", "")
-            if msg_type == "file":
-                extensions = getattr(message, "extensions", {}) or {}
-                file_content = extensions.get("content", {})
-                if isinstance(file_content, dict):
-                    fname = file_content.get("fileName", "")
-                    if fname:
-                        content = f"[文件] {fname}"
-
-        # Fallback: card message (钉钉文档分享卡片 / link card)
-        # When a user shares a DingTalk Doc to the bot, the msgtype is "card"
-        # and the card data lives in extensions['card'] (SDK's from_dict maps
-        # unhandled fields to extensions).  Extract title + doc URL so the
-        # message isn't silently dropped as "empty".
-        if not content:
-            msg_type = getattr(message, "message_type", "")
-            # Handle card-type messages (文档分享卡片 / link card)
-            if msg_type == "card":
-                extensions = getattr(message, "extensions", {}) or {}
-                card = extensions.get("card", {})
-                if isinstance(card, dict):
-                    title = card.get("title", "")
-                    raw_content = card.get("content", "")
-                    doc_url = ""
-                    if raw_content is None:
-                        doc_url = ""
-                    elif isinstance(raw_content, dict):
-                        doc_url = raw_content.get("url", "") or raw_content.get("docUrl", "")
-                    elif isinstance(raw_content, str):
-                        stripped = raw_content.strip()
-                        if not stripped:
-                            doc_url = ""
-                        else:
-                            try:
-                                parsed = json.loads(stripped)
-                                if isinstance(parsed, dict):
-                                    doc_url = parsed.get("url", "") or parsed.get("docUrl", "")
-                            except (ValueError, TypeError):
-                                doc_url = raw_content
-                    parts = []
-                    if title:
-                        parts.append(f"[文档] {title}")
-                    if doc_url:
-                        parts.append(doc_url)
-                    if parts:
-                        content = " ".join(parts)
-                # Last-resort: raw text field from extensions (if present)
-                if not content:
-                    ext_text = extensions.get("text", {})
-                    if isinstance(ext_text, dict):
-                        content = (ext_text.get("content", "") or "").strip()
-
-            # Handle interactiveCard messages (钉钉文档分享卡片 / doc link card)
-            # structure: extensions["content"]["biz_custom_action_url"] and
-            # extensions["content"]["title"] for the card title
-            if msg_type == "interactiveCard" and not content:
-                extensions = getattr(message, "extensions", {}) or {}
-                ext_content = extensions.get("content", {})
-                if isinstance(ext_content, dict):
-                    doc_url = ext_content.get("biz_custom_action_url", "")
-                    title = ext_content.get("title", "")
-                    if doc_url or title:
-                        parts = []
-                        if title:
-                            parts.append(f"[文档卡片] {title}")
-                        else:
-                            parts.append("[文档卡片]")
-                        if doc_url:
-                            parts.append(doc_url)
-                        content = " ".join(parts)
-
-        # Do NOT strip "@bot" from the text.  The mention is a routing
-        # signal (delivered structurally via callback `isInAtList`), and
-        # regex-stripping @handles would collateral-damage e-mails
-        # (alice@example.com), SSH URLs (git@github.com), and literal
-        # references the user wrote ("what does @openai think").  Let the
-        # LLM see the raw text — it handles "@bot hello" cleanly.
-        return content
+        return extract_text(message)
 
     def _extract_media(self, message: "ChatbotMessage"):
-        """Extract media info from message. Returns (MessageType, [urls], [mime_types])."""
-        msg_type = MessageType.TEXT
-        media_urls = []
-        media_types = []
+        return extract_media(message, MessageType)
 
-        # Check for image/picture
-        image_content = getattr(message, "image_content", None)
-        if image_content:
-            download_code = getattr(image_content, "download_code", None)
-            if download_code:
-                media_urls.append(download_code)
-                media_types.append("image")
-                msg_type = MessageType.PHOTO
-
-        # Check for rich text with mixed content
-        rich_text = getattr(message, "rich_text_content", None) or getattr(
-            message, "rich_text", None
-        )
-        if rich_text:
-            rich_list = getattr(rich_text, "rich_text_list", None) or rich_text
-            if isinstance(rich_list, list):
-                for item in rich_list:
-                    if isinstance(item, dict):
-                        dl_code = (
-                            item.get("downloadCode") or item.get("download_code") or ""
-                        )
-                        item_type = item.get("type", "")
-                        if dl_code:
-                            mapped = DINGTALK_TYPE_MAPPING.get(item_type, "file")
-                            media_urls.append(dl_code)
-                            if mapped == "image":
-                                media_types.append("image")
-                                if msg_type == MessageType.TEXT:
-                                    msg_type = MessageType.PHOTO
-                            elif mapped == "audio":
-                                media_types.append("audio")
-                                if msg_type == MessageType.TEXT:
-                                    # DingTalk's "voice" rich-text item is a
-                                    # native voice note — route through STT.
-                                    # "audio" comes from file uploads only;
-                                    # keep those as AUDIO (no auto-STT).
-                                    if item_type == "voice":
-                                        msg_type = MessageType.VOICE
-                                    else:
-                                        msg_type = MessageType.AUDIO
-                            elif mapped == "video":
-                                media_types.append("video")
-                                if msg_type == MessageType.TEXT:
-                                    msg_type = MessageType.VIDEO
-                            else:
-                                media_types.append("application/octet-stream")
-                                if msg_type == MessageType.TEXT:
-                                    msg_type = MessageType.DOCUMENT
-
-        msg_type_str = getattr(message, "message_type", "") or ""
-        if msg_type_str == "picture" and not media_urls:
-            msg_type = MessageType.PHOTO
-        elif msg_type_str == "richText":
-            # Only re-derive the type when the rich-text scan above left it
-            # at TEXT. The scan may already have promoted it to VOICE/AUDIO/
-            # VIDEO/DOCUMENT for embedded media items — resetting those here
-            # dropped native voice notes back to TEXT and skipped STT
-            # (#38211, #38219; analysis from #38276).
-            if msg_type == MessageType.TEXT and any(
-                "image" in t for t in media_types
-            ):
-                msg_type = MessageType.PHOTO
-        elif msg_type_str == "audio":
-            # Voice message — DingTalk already provides recognition text.
-            # Do NOT add media_urls here: if audio_paths is non-empty,
-            # run.py's _enrich_message_with_transcription will overwrite
-            # the recognition text with a failed STT attempt (whisper not installed).
-            # The recognition text from extensions['content']['recognition']
-            # is sufficient and already extracted by _extract_text.
-            if msg_type == MessageType.TEXT:
-                msg_type = MessageType.VOICE
-        elif msg_type_str in ("file", "image"):
-            extensions = getattr(message, "extensions", {}) or {}
-            ext_content = extensions.get("content", {})
-            if isinstance(ext_content, dict):
-                dl_code = ext_content.get("downloadCode") or ""
-                fname = ext_content.get("fileName", "")
-                if dl_code:
-                    media_urls.append(dl_code)
-                    mime = "application/octet-stream"
-                    # Map common extensions
-                    if fname:
-                        ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
-                        mime = EXT_MAP.get(ext, mime)
-                    media_types.append(mime)
-                    if msg_type == MessageType.TEXT:
-                        # Image messages → PHOTO (distinct busy-session handling
-                        # in gateway/platforms/base.py).
-                        # File messages with image MIME types (e.g. a .png sent
-                        # as a file attachment) are also classified as PHOTO —
-                        # the user's intent is to share an image regardless of
-                        # how DingTalk delivers it.
-                        if msg_type_str == "image" or mime.startswith("image/"):
-                            msg_type = MessageType.PHOTO
-                        else:
-                            msg_type = MessageType.DOCUMENT
-
-        return msg_type, media_urls, media_types
+    @staticmethod
+    def _normalize_markdown(text: str) -> str:
+        return normalize_markdown(text)
 
     # -- Outbound messaging -------------------------------------------------
 
@@ -991,12 +751,12 @@ class DingTalkAdapter(BasePlatformAdapter):
     ) -> SendResult:
         """Send a markdown reply via DingTalk session webhook."""
         metadata = metadata or {}
-        logger.debug(
-            "[%s] send() chat_id=%s card_enabled=%s",
-            self.name,
-            chat_id,
-            bool(self._card_template_id and self._card_sdk),
-        )
+
+        # H1 治理第 5 项 · 出站闸门：框架产物不进业务群（判据见 delivery_gate）。
+        _blocked = blocked_send_result(metadata, reply_to, self.name, SendResult, logger)
+        if _blocked is not None: return _blocked
+        logger.debug("[%s] send() has_chat_id=%s card_enabled=%s", self.name,
+                     bool(chat_id), bool(self._card_template_id and self._card_sdk))
 
         # Check metadata first (for direct webhook sends)
         session_webhook = metadata.get("session_webhook")
@@ -1004,33 +764,43 @@ class DingTalkAdapter(BasePlatformAdapter):
             webhook_info = self._get_valid_webhook(chat_id)
             if not webhook_info:
                 logger.warning(
-                    "[%s] No valid session_webhook for chat_id=%s",
-                    self.name, chat_id,
+                    "[%s] No valid session_webhook has_chat_id=%s",
+                    self.name, bool(chat_id),
                 )
                 return SendResult(
                     success=False,
                     error="No valid session_webhook available. Reply must follow an incoming message.",
+                    raw_response={"delivery_outcome": "rejected"},
                 )
             session_webhook, _ = webhook_info
 
         if not self._http_client:
-            return SendResult(success=False, error="HTTP client not initialized")
+            return SendResult(
+                success=False,
+                error="HTTP client not initialized",
+                raw_response={"delivery_outcome": "rejected"},
+            )
 
         # Look up the inbound message for this chat (for AI Card routing)
         current_message = self._message_contexts.get(chat_id)
 
-        # ``reply_to`` is the signal that this send is the FINAL response
-        # to an inbound user message — only `base.py:_send_with_retry` sets
-        # it.  Tool-progress, commentary, and stream-consumer first-sends
-        # all leave it None.  We use it for two orthogonal decisions:
-        #   1. finalize on create?  Yes if final reply, No if intermediate
-        #      (intermediate cards stay in streaming state so edit_message
-        #      updates don't flicker closed→streaming→closed repeatedly).
-        #   2. fire Done reaction?  Only when this is the final reply.
+        # ``reply_to`` is the signal that this send is the FINAL response to
+        # an inbound user message — only `base.py:_send_with_retry` sets it.
+        # Decisions keyed on it: finalize-on-create + fire Done only for
+        # final replies; intermediate sends stay in streaming state.
         is_final_reply = reply_to is not None
 
+        # Structured @-mentions requested by the caller (e.g. the
+        # product-confirmation tool @-ing the product owner). AI Cards have no
+        # at-mention field, so a send carrying at_user_ids must take the
+        # webhook markdown path deterministically.
+        raw_at = metadata.get("at_user_ids") or []
+        if isinstance(raw_at, str):
+            raw_at = [raw_at]
+        at_user_ids = [str(u) for u in raw_at if str(u).strip()]
+
         # Try AI Card first (using alibabacloud_dingtalk.card_1_0 SDK).
-        if self._card_template_id and current_message and self._card_sdk:
+        if self._card_template_id and current_message and self._card_sdk and not at_user_ids:
             # Close any previously-open streaming cards for this chat
             # before creating a new one (handles tool-progress → final-
             # response handoff; also cleans up lingering commentary cards).
@@ -1041,9 +811,17 @@ class DingTalkAdapter(BasePlatformAdapter):
                 finalize=is_final_reply,
             )
             if result and result.success:
+                raw_response = (
+                    dict(result.raw_response)
+                    if isinstance(result.raw_response, dict)
+                    else {}
+                )
+                raw_response["delivery_outcome"] = "delivered"
+                result.raw_response = raw_response
                 if is_final_reply:
                     # Final reply: card closed, swap Thinking → Done.
                     self._fire_done_reaction(chat_id)
+                    mark_h1_turn_delivered(self, chat_id=chat_id, message_id=result.message_id)
                 else:
                     # Intermediate (tool progress / commentary / streaming
                     # first chunk): keep the card open and track it so the
@@ -1064,31 +842,68 @@ class DingTalkAdapter(BasePlatformAdapter):
             "msgtype": "markdown",
             "markdown": {"title": "Hermes", "text": normalized},
         }
+        if at_user_ids:
+            payload["at"] = {"atUserIds": at_user_ids, "isAtAll": False}
 
         try:
             resp = await self._http_client.post(
                 session_webhook, json=payload, timeout=15.0
             )
             if resp.status_code < 300:
+                # DingTalk webhooks report most delivery failures (robot
+                # removed from the chat, content blocked by moderation,
+                # expired webhook) as HTTP 200 with errcode != 0 in the JSON
+                # body — treat those as failures, not silent successes.
+                try:
+                    body_json = resp.json()
+                except Exception:
+                    body_json = None
+                if isinstance(body_json, dict) and body_json.get("errcode", 0) != 0:
+                    logger.warning(
+                        "[%s] Send rejected by DingTalk errcode=%s errmsg=%s",
+                        self.name, body_json.get("errcode"),
+                        str(body_json.get("errmsg"))[:200],
+                    )
+                    return SendResult(
+                        success=False,
+                        error=f"DingTalk errcode {body_json.get('errcode')}:"
+                              f" {str(body_json.get('errmsg'))[:200]}",
+                        raw_response={"delivery_outcome": "rejected"},
+                    )
                 # Webhook path: fire Done only for final replies, same as
-                # the card path.
+                # the card path; flags delivery too (I1: the kit knows the
+                # send succeeded — no quote authentication in V2).
+                _webhook_out_id = uuid.uuid4().hex[:12]
                 if is_final_reply:
                     self._fire_done_reaction(chat_id)
-                return SendResult(success=True, message_id=uuid.uuid4().hex[:12])
+                    mark_h1_turn_delivered(self, chat_id=chat_id, message_id=_webhook_out_id)
+                return SendResult(
+                    success=True,
+                    message_id=_webhook_out_id,
+                    raw_response={"delivery_outcome": "delivered"},
+                )
             body = resp.text
             logger.warning(
                 "[%s] Send failed HTTP %d: %s", self.name, resp.status_code, body[:200]
             )
             return SendResult(
-                success=False, error=f"HTTP {resp.status_code}: {body[:200]}"
+                success=False,
+                error=f"HTTP {resp.status_code}: {body[:200]}",
+                raw_response={"delivery_outcome": "rejected"},
             )
         except httpx.TimeoutException:
             return SendResult(
-                success=False, error="Timeout sending message to DingTalk"
+                success=False,
+                error="Timeout sending message to DingTalk",
+                raw_response={"delivery_outcome": "unknown"},
             )
         except Exception as e:
             logger.error("[%s] Send error: %s", self.name, e)
-            return SendResult(success=False, error=str(e))
+            return SendResult(
+                success=False,
+                error=str(e),
+                raw_response={"delivery_outcome": "unknown"},
+            )
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """DingTalk does not support typing indicators."""
@@ -1335,6 +1150,7 @@ class DingTalkAdapter(BasePlatformAdapter):
                     self.name, message_id,
                 )
                 self._fire_done_reaction(chat_id)
+                mark_h1_turn_delivered(self, chat_id=chat_id, message_id=message_id)
             else:
                 # Non-final edit reopens the card into streaming state —
                 # track it so the next send() can auto-close it as a
@@ -1447,8 +1263,8 @@ class DingTalkAdapter(BasePlatformAdapter):
                     request, sdk_headers, runtime
                 )
             logger.info(
-                "[%s] _send_emotion: %s %s on msg=%s",
-                self.name, action, emoji_name, open_msg_id[:24],
+                "[%s] _send_emotion: %s %s has_message_id=%s",
+                self.name, action, emoji_name, bool(open_msg_id),
             )
         except Exception:
             logger.debug(
@@ -1461,44 +1277,45 @@ class DingTalkAdapter(BasePlatformAdapter):
         if not token:
             return
 
-        robot_code = getattr(message, "robot_code", None) or self._client_id
+        msg_robot_code = getattr(message, "robot_code", None)
+        robot_code = self._client_id or msg_robot_code
+        logger.info(
+            "[%s] media dl robotCode expt-C: using_client_id=%s msg_rc_matches=%s",
+            self.name,
+            bool(self._client_id),
+            msg_robot_code == self._client_id,
+        )
         codes_to_resolve = []
 
-        # Collect codes and references to update
-        # 1. Single image content
         img_content = getattr(message, "image_content", None)
         if img_content and getattr(img_content, "download_code", None):
             codes_to_resolve.append((img_content, "download_code"))
 
-        # 2. Rich text list
-        rich_text = getattr(message, "rich_text_content", None)
+        rich_text = getattr(message, "rich_text_content", None) or getattr(
+            message, "rich_text", None
+        )
         if rich_text:
-            rich_list = getattr(rich_text, "rich_text_list", []) or []
+            rich_list = getattr(rich_text, "rich_text_list", None) or rich_text
             for item in rich_list:
                 if isinstance(item, dict):
                     for key in ("downloadCode", "pictureDownloadCode", "download_code"):
                         if item.get(key):
                             codes_to_resolve.append((item, key))
 
-        # 3. File/image message (msgtype='file' or 'image', codes in extensions)
-        msg_type_str = getattr(message, "message_type", "") or ""
-        if msg_type_str in ("file", "image"):
-            extensions = getattr(message, "extensions", {}) or {}
-            ext_content = extensions.get("content", {})
-            if isinstance(ext_content, dict) and ext_content.get("downloadCode"):
-                codes_to_resolve.append((ext_content, "downloadCode"))
+        replied_file = _get_replied_file_content(message)
+        if replied_file:
+            for key in ("downloadCode", "download_code"):
+                if replied_file.get(key):
+                    codes_to_resolve.append((replied_file, key))
 
         if not codes_to_resolve:
             return
 
-        # Resolve all codes in parallel
         tasks = []
         for obj, key in codes_to_resolve:
             code = getattr(obj, key, None) if hasattr(obj, key) else obj.get(key)
             if code:
-                tasks.append(
-                    self._fetch_download_url(code, robot_code, token, obj, key)
-                )
+                tasks.append(self._fetch_download_url(code, robot_code, token, obj, key))
 
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1512,168 +1329,108 @@ class DingTalkAdapter(BasePlatformAdapter):
                 self.name,
             )
             return
-        try:
-            request = dingtalk_robot_models.RobotMessageFileDownloadRequest(
-                download_code=code,
-                robot_code=robot_code,
-            )
-            headers = dingtalk_robot_models.RobotMessageFileDownloadHeaders(
-                x_acs_dingtalk_access_token=token,
-            )
-            runtime = tea_util_models.RuntimeOptions()
-            response = await self._robot_sdk.robot_message_file_download_with_options_async(
-                request, headers, runtime
-            )
-            body = response.body if response else None
-            if body:
-                url = getattr(body, "download_url", None)
-                if url:
-                    if hasattr(obj, key):
-                        setattr(obj, key, url)
-                    elif isinstance(obj, dict):
-                        obj[key] = url
-            else:
+        last_err = None
+        for attempt in range(3):
+            try:
+                request = dingtalk_robot_models.RobotMessageFileDownloadRequest(
+                    download_code=code,
+                    robot_code=robot_code,
+                )
+                headers = dingtalk_robot_models.RobotMessageFileDownloadHeaders(
+                    x_acs_dingtalk_access_token=token,
+                )
+                runtime = tea_util_models.RuntimeOptions()
+                response = await self._robot_sdk.robot_message_file_download_with_options_async(
+                    request, headers, runtime
+                )
+                body = response.body if response else None
+                if body:
+                    url = getattr(body, "download_url", None)
+                    if url:
+                        filename = ""
+                        if isinstance(obj, dict):
+                            filename = str(obj.get("fileName") or "")
+                        if not filename:
+                            path = url.split("?", 1)[0].rstrip("/")
+                            basename = path.rsplit("/", 1)[-1] if "/" in path else ""
+                            filename = basename if ("." in basename) else "dingtalk_image.png"
+                        cached = await self._cache_downloaded_file_url(url, filename)
+                        if cached:
+                            url = cached
+                        if hasattr(obj, key):
+                            setattr(obj, key, url)
+                        elif isinstance(obj, dict):
+                            obj[key] = url
+                    if attempt > 0:
+                        logger.info(
+                            "[%s] media download OK on retry #%d for key=%s",
+                            self.name,
+                            attempt,
+                            key,
+                        )
+                    return
                 logger.warning(
-                    "[%s] Failed to download media: empty response for code %s",
+                    "[%s] media download empty response for key=%s attempt=%d",
                     self.name,
-                    code,
+                    key,
+                    attempt,
                 )
-        except Exception as e:
-            logger.error("[%s] Error resolving media code %s: %s", self.name, code, e)
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "[%s] media download attempt=%d failed key=%s error_type=%s provider_code_present=%s",
+                    self.name,
+                    attempt,
+                    key,
+                    type(exc).__name__,
+                    bool(getattr(exc, "code", None)),
+                )
+            if attempt < 2:
+                await asyncio.sleep(0.6 * (attempt + 1))
+        logger.error(
+            "[%s] Error resolving media key=%s after 3 attempts error_type=%s provider_code_present=%s",
+            self.name,
+            key,
+            type(last_err).__name__ if last_err else "Unknown",
+            bool(getattr(last_err, "code", None)) if last_err else False,
+        )
 
-    @staticmethod
-    def _normalize_markdown(text: str) -> str:
-        """Normalize markdown for DingTalk's parser.
-
-        DingTalk's markdown renderer has quirks:
-        - Numbered lists need blank line before them
-        - Indented code blocks may render incorrectly
-        """
-        lines = text.split("\n")
-        out = []
-        for i, line in enumerate(lines):
-            # Ensure blank line before numbered list items
-            is_numbered = re.match(r"^\d+\.\s", line.strip())
-            if is_numbered and i > 0:
-                prev = lines[i - 1]
-                if prev.strip() and not re.match(r"^\d+\.\s", prev.strip()):
-                    out.append("")
-            # Dedent fenced code blocks
-            if line.strip().startswith("```") and line != line.lstrip():
-                indent = len(line) - len(line.lstrip())
-                line = line[indent:]
-            out.append(line)
-        return "\n".join(out)
-
-
-# ---------------------------------------------------------------------------
-# Internal stream handler
-# ---------------------------------------------------------------------------
-
-
-class _IncomingHandler(
-    dingtalk_stream.ChatbotHandler if DINGTALK_STREAM_AVAILABLE else object
-):
-    """dingtalk-stream ChatbotHandler that forwards messages to the adapter.
-
-    SDK >= 0.20 changed process() from sync to async, and the message
-    parameter from ChatbotMessage to CallbackMessage. We parse the
-    CallbackMessage.data dict into a ChatbotMessage before forwarding.
-    """
-
-    def __init__(self, adapter: DingTalkAdapter, loop: Optional[asyncio.AbstractEventLoop] = None):
-        if DINGTALK_STREAM_AVAILABLE:
-            super().__init__()
-        self._adapter = adapter
-        self._loop = loop
-
-    def pre_start(self) -> None:
-        """No-op pre-start hook required by dingtalk-stream SDK.
-
-        The SDK calls ``pre_start()`` on every registered handler before
-        opening the WebSocket connection.  Without this method, the SDK
-        raises ``AttributeError: '_IncomingHandler' object has no
-        attribute 'pre_start'`` and kills the stream connection.
-        """
-        return
-
-    async def process(self, message: "CallbackMessage"):
-        """Called by dingtalk-stream (>=0.20) when a message arrives.
-
-        dingtalk-stream >= 0.24 passes a CallbackMessage whose ``.data`` contains
-        the chatbot payload. Convert it to ChatbotMessage via
-        ``ChatbotMessage.from_dict()``.
-
-        Message processing is dispatched as a background task so that this
-        method returns the ACK immediately — blocking here would prevent the
-        SDK from sending heartbeats, eventually causing a disconnect.
-        """
+    async def _cache_downloaded_file_url(self, url: str, filename: str) -> Optional[str]:
+        """Download a DingTalk file URL and cache it for the agent."""
+        if not HTTPX_AVAILABLE:
+            return None
+        mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         try:
-            # CallbackMessage.data is a dict containing the raw DingTalk payload
-            data = message.data
-            if isinstance(data, str):
-                data = json.loads(data)
-
-            # Parse dict into ChatbotMessage using SDK's from_dict
-            chatbot_msg = ChatbotMessage.from_dict(data)
-
-            # Ensure session_webhook is populated even if the SDK's
-            # from_dict() did not map it (field name mismatch across
-            # SDK versions).
-            if not getattr(chatbot_msg, "session_webhook", None):
-                webhook = (
-                    data.get("sessionWebhook")
-                    or data.get("session_webhook")
-                    or ""
-                ) if isinstance(data, dict) else ""
-                if webhook:
-                    chatbot_msg.session_webhook = webhook
-
-            # Ensure is_in_at_list is populated from the structured callback
-            # flag even if from_dict() did not map it.  DingTalk sends
-            # ``isInAtList`` in the raw payload; the adapter's mention check
-            # reads the ChatbotMessage attribute ``is_in_at_list``.
-            if not getattr(chatbot_msg, "is_in_at_list", False):
-                raw_flag = (
-                    data.get("isInAtList") if isinstance(data, dict) else False
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                response = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": "HermesAgent/1.0",
+                        "Accept": "*/*",
+                    },
                 )
-                if raw_flag:
-                    chatbot_msg.is_in_at_list = True
-
-            msg_id = getattr(chatbot_msg, "message_id", None) or ""
-            conversation_id = getattr(chatbot_msg, "conversation_id", None) or ""
-
-            # Thinking reaction — fire-and-forget, tracked
-            if msg_id and conversation_id:
-                self._adapter._spawn_bg(
-                    self._adapter._send_emotion(
-                        msg_id, conversation_id, "🤔Thinking", recall=False,
-                    )
+                response.raise_for_status()
+            cached = cache_media_bytes(
+                response.content,
+                filename=filename,
+                mime_type=mime_type,
+                default_kind="document",
+            )
+            if cached:
+                logger.info(
+                    "[%s] Cached DingTalk file type=%s",
+                    self.name,
+                    cached.media_type,
                 )
-
-            # Fire-and-forget: return ACK immediately, process in background.
-            # Blocking here would prevent the SDK from sending heartbeats,
-            # eventually causing a disconnect.  _on_message is wrapped so
-            # exceptions inside the task surface in logs instead of
-            # disappearing into the event loop.
-            asyncio.create_task(self._safe_on_message(chatbot_msg))
-        except Exception:
-            logger.exception(
-                "[%s] Error preparing incoming message", self._adapter.name
+                return cached.path
+        except Exception as exc:
+            logger.warning(
+                "[%s] Failed to cache DingTalk file ext=%s error_type=%s",
+                self.name,
+                os.path.splitext(str(filename))[1].lower()[:16],
+                type(exc).__name__,
             )
-            return AckMessage.STATUS_SYSTEM_EXCEPTION, "error"
-
-        return AckMessage.STATUS_OK, "OK"
-
-    async def _safe_on_message(self, chatbot_msg: "ChatbotMessage") -> None:
-        """Wrapper that catches exceptions from _on_message."""
-        try:
-            await self._adapter._on_message(chatbot_msg)
-        except Exception:
-            logger.exception(
-                "[%s] Error processing incoming message", self._adapter.name
-            )
-
+        return None
 
 # ──────────────────────────────────────────────────────────────────────────
 # Plugin migration glue (#41112 / #3823)
@@ -1687,188 +1444,6 @@ class _IncomingHandler(
 # dict in hermes_cli/gateway.py, and the _send_dingtalk dispatch in
 # tools/send_message_tool.py).
 # ──────────────────────────────────────────────────────────────────────────
-
-
-async def _standalone_send(
-    pconfig,
-    chat_id,
-    message,
-    *,
-    thread_id=None,
-    media_files=None,
-    force_document=False,
-):
-    """Out-of-process DingTalk delivery via a static robot webhook URL.
-
-    Implements the standalone_sender_fn contract so deliver=dingtalk cron jobs
-    succeed when cron runs separately from the gateway. The live adapter uses
-    per-session webhook URLs from incoming messages, which aren't available
-    out-of-process; this path uses the static DINGTALK_WEBHOOK_URL / extra
-    webhook_url instead. Replaces the legacy _send_dingtalk helper.
-    """
-    extra = getattr(pconfig, "extra", {}) or {}
-    try:
-        import httpx
-    except ImportError:
-        return {"error": "httpx not installed"}
-    try:
-        webhook_url = extra.get("webhook_url") or os.getenv("DINGTALK_WEBHOOK_URL", "")
-        if not webhook_url:
-            return {"error": "DingTalk not configured. Set DINGTALK_WEBHOOK_URL env var or webhook_url in dingtalk platform extra config."}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                webhook_url,
-                json={"msgtype": "text", "text": {"content": message}},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("errcode", 0) != 0:
-                return {"error": f"DingTalk API error: {data.get('errmsg', 'unknown')}"}
-        return {"success": True, "platform": "dingtalk", "chat_id": chat_id}
-    except Exception as e:
-        # Redact the access_token from webhook URLs that may appear in the
-        # exception text. Reuse send_message_tool._error's redaction so the
-        # logic stays single-sourced (lazy import avoids a circular at module
-        # load). Falls back to a plain message if that helper is unavailable.
-        try:
-            from tools.send_message_tool import _error as _redact_error
-            return _redact_error(f"DingTalk send failed: {e}")
-        except Exception:
-            return {"error": f"DingTalk send failed: {e}"}
-
-
-def interactive_setup() -> None:
-    """Configure DingTalk — QR scan (recommended) or manual credential entry.
-
-    Replaces hermes_cli/setup.py-era _setup_dingtalk + the static
-    _PLATFORMS["dingtalk"] dict in hermes_cli/gateway.py. CLI helpers are
-    lazy-imported so the plugin's module-load surface stays minimal.
-    """
-    from hermes_cli.config import get_env_value, save_env_value
-    from hermes_cli.setup import prompt_choice
-    from hermes_cli.cli_output import (
-        prompt,
-        prompt_yes_no,
-        print_header,
-        print_success,
-        print_warning,
-    )
-
-    print_header("DingTalk")
-    existing = get_env_value("DINGTALK_CLIENT_ID")
-    if existing:
-        print_success(f"DingTalk is already configured (Client ID: {existing}).")
-        if not prompt_yes_no("Reconfigure DingTalk?", False):
-            return
-
-    method = prompt_choice(
-        "Choose setup method",
-        [
-            "QR Code Scan (Recommended, auto-obtain Client ID and Client Secret)",
-            "Manual Input (Client ID and Client Secret)",
-        ],
-        default=0,
-    )
-
-    if method == 0:
-        try:
-            from hermes_cli.dingtalk_auth import dingtalk_qr_auth
-        except ImportError as exc:
-            print_warning(f"QR auth module failed to load ({exc}), falling back to manual input.")
-            _manual_credential_entry(prompt, save_env_value, print_success)
-            return
-        result = dingtalk_qr_auth()
-        if result is None:
-            print_warning("QR auth incomplete, falling back to manual input.")
-            _manual_credential_entry(prompt, save_env_value, print_success)
-            return
-        client_id, client_secret = result
-        save_env_value("DINGTALK_CLIENT_ID", client_id)
-        save_env_value("DINGTALK_CLIENT_SECRET", client_secret)
-        print_success("DingTalk configured via QR scan!")
-    else:
-        _manual_credential_entry(prompt, save_env_value, print_success)
-
-
-def _manual_credential_entry(prompt, save_env_value, print_success) -> None:
-    client_id = prompt("DingTalk Client ID (app key)")
-    if not client_id:
-        return
-    save_env_value("DINGTALK_CLIENT_ID", client_id)
-    client_secret = prompt("DingTalk Client Secret", password=True)
-    if client_secret:
-        save_env_value("DINGTALK_CLIENT_SECRET", client_secret)
-    print_success("DingTalk credentials saved")
-
-
-def _apply_yaml_config(yaml_cfg: dict, dingtalk_cfg: dict) -> dict | None:
-    """Translate config.yaml dingtalk: keys into DINGTALK_* env vars.
-
-    Implements the apply_yaml_config_fn contract (#24849). Mirrors the legacy
-    dingtalk_cfg block from gateway/config.py::load_gateway_config(). Env vars
-    take precedence over YAML (each assignment guarded by not os.getenv(...)).
-    Returns None — everything flows through env.
-    """
-    import json as _json
-    if "require_mention" in dingtalk_cfg and not os.getenv("DINGTALK_REQUIRE_MENTION"):
-        os.environ["DINGTALK_REQUIRE_MENTION"] = str(dingtalk_cfg["require_mention"]).lower()
-    if "mention_patterns" in dingtalk_cfg and not os.getenv("DINGTALK_MENTION_PATTERNS"):
-        os.environ["DINGTALK_MENTION_PATTERNS"] = _json.dumps(dingtalk_cfg["mention_patterns"])
-    frc = dingtalk_cfg.get("free_response_chats")
-    if frc is not None and not os.getenv("DINGTALK_FREE_RESPONSE_CHATS"):
-        if isinstance(frc, list):
-            frc = ",".join(str(v) for v in frc)
-        os.environ["DINGTALK_FREE_RESPONSE_CHATS"] = str(frc)
-    ac = dingtalk_cfg.get("allowed_chats")
-    if ac is not None and not os.getenv("DINGTALK_ALLOWED_CHATS"):
-        if isinstance(ac, list):
-            ac = ",".join(str(v) for v in ac)
-        os.environ["DINGTALK_ALLOWED_CHATS"] = str(ac)
-    allowed = dingtalk_cfg.get("allowed_users")
-    if allowed is None:
-        # Fall back to the documented nested paths (#44928). The docs
-        # (website/docs/user-guide/messaging/dingtalk.md) configure the
-        # allowlist at gateway.platforms.dingtalk.extra.allowed_users; the
-        # adapter reads it from PlatformConfig.extra, but gateway
-        # authorization (_is_user_authorized in gateway/authz_mixin.py)
-        # only consults DINGTALK_ALLOWED_USERS — without this bridge a
-        # nested-only allowlist passes the adapter and is then denied at
-        # the gateway. Check this block's own extra first (the dispatch
-        # loop passes the platforms block here when no top-level
-        # ``dingtalk:`` section exists), then both nested containers.
-        _extra = dingtalk_cfg.get("extra")
-        if isinstance(_extra, dict):
-            allowed = _extra.get("allowed_users")
-        if allowed is None:
-            _gw = yaml_cfg.get("gateway")
-            _gw_platforms = _gw.get("platforms") if isinstance(_gw, dict) else None
-            for _container in (_gw_platforms, yaml_cfg.get("platforms")):
-                if not isinstance(_container, dict):
-                    continue
-                _dt = _container.get("dingtalk")
-                _dt_extra = _dt.get("extra") if isinstance(_dt, dict) else None
-                if isinstance(_dt_extra, dict) and _dt_extra.get("allowed_users") is not None:
-                    allowed = _dt_extra.get("allowed_users")
-                    break
-    if allowed is not None and not os.getenv("DINGTALK_ALLOWED_USERS"):
-        if isinstance(allowed, list):
-            allowed = ",".join(str(v) for v in allowed)
-        os.environ["DINGTALK_ALLOWED_USERS"] = str(allowed)
-    return None
-
-
-def _is_connected(config) -> bool:
-    """DingTalk is connected when client_id + client_secret are present.
-
-    Mirrors the legacy _PLATFORM_CONNECTED_CHECKERS[Platform.DINGTALK] entry.
-    Reads from PlatformConfig.extra first, then env vars.
-    """
-    extra = getattr(config, "extra", {}) or {}
-    return bool(
-        (extra.get("client_id") or os.getenv("DINGTALK_CLIENT_ID"))
-        and (extra.get("client_secret") or _get_scoped_secret("DINGTALK_CLIENT_SECRET"))
-    )
-
 
 def _build_adapter(config):
     """Factory wrapper that constructs DingTalkAdapter from a PlatformConfig."""
@@ -1895,3 +1470,13 @@ def register(ctx) -> None:
         emoji="🐳",
         allow_update_command=True,
     )
+    # Admin-gated 1:1 private-message tool (config-driven allowlist; see private_send.py).
+    # A tool-registration failure must never break the platform adapter itself.
+    try:
+        from .private_send import register_private_send_tool
+
+        register_private_send_tool(ctx)
+    except Exception:  # noqa: BLE001 — optional tool; degrade without killing the platform
+        logging.getLogger(__name__).warning(
+            "DingTalk private-send tool registration failed", exc_info=True
+        )

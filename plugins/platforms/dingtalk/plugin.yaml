@@ -5,9 +5,7 @@ version: 1.0.0
 description: >
   DingTalk gateway adapter for Hermes Agent.
   Connects to DingTalk via the dingtalk-stream SDK (Stream Mode) and relays
-  messages between DingTalk chats and the Hermes agent. Supports text, images,
-  audio, video, rich text, files, group @mention gating, free-response chats,
-  and per-user allowlists.
+  messages between DingTalk chats and the Hermes agent.
 author: NousResearch
 requires_env:
   - name: DINGTALK_CLIENT_ID
